@@ -33,53 +33,11 @@ int usb_init_controller_handshake(int fd, usb_controller_type_t type)
     struct usb_ctl_request req;
 
     if (type == CTRL_NINTENDO_SWITCH_PRO) {
-        long t0 = now_ms();
-
-        /* Switch Pro handshake 1: 0x80 0x02 */
-        uint8_t hs1[] = { 0x80, 0x02 };
-        memset(&req, 0, sizeof(req));
-        req.ucr_request.bmRequestType = 0x21; /* Class, Interface */
-        req.ucr_request.bRequest = 0x09;      /* SET_REPORT */
-        USETW(req.ucr_request.wValue, 0x0101);
-        USETW(req.ucr_request.wLength, sizeof(hs1));
-        req.ucr_data = hs1;
-        long s1 = now_ms();
-        errno = 0;
-        int r1 = ioctl(fd, USB_DO_REQUEST, &req);
-        int e1 = (r1 == 0) ? 0 : errno;
-        long e1_ms = now_ms();
-        log_line("usb_ctrl: Switch Pro hs1 (80 02) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
-                 r1, e1, strerror(e1), req.ucr_actlen, e1_ms - s1, e1_ms - t0);
-        usleep(20000);
-
-        /* Handshake 2: 0x80 0x04 */
-        uint8_t hs2[] = { 0x80, 0x04 };
-        req.ucr_actlen = 0;
-        USETW(req.ucr_request.wLength, sizeof(hs2));
-        req.ucr_data = hs2;
-        long s2 = now_ms();
-        errno = 0;
-        int r2 = ioctl(fd, USB_DO_REQUEST, &req);
-        int e2 = (r2 == 0) ? 0 : errno;
-        long e2_ms = now_ms();
-        log_line("usb_ctrl: Switch Pro hs2 (80 04) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
-                 r2, e2, strerror(e2), req.ucr_actlen, e2_ms - s2, e2_ms - t0);
-        usleep(20000);
-
-        /* Handshake 3: Enable standard 60Hz full reporting (subcommand 0x03 0x30) */
-        uint8_t hs3[] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x30 };
-        req.ucr_actlen = 0;
-        USETW(req.ucr_request.wLength, sizeof(hs3));
-        req.ucr_data = hs3;
-        long s3 = now_ms();
-        errno = 0;
-        int r3 = ioctl(fd, USB_DO_REQUEST, &req);
-        int e3 = (r3 == 0) ? 0 : errno;
-        long e3_ms = now_ms();
-        log_line("usb_ctrl: Switch Pro hs3 (01..03 30) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
-                 r3, e3, strerror(e3), req.ucr_actlen, e3_ms - s3, e3_ms - t0);
-        log_line("usb_ctrl: Switch Pro handshake completed (r=%d/%d/%d, total=%ld ms)",
-                 r1, r2, r3, e3_ms - t0);
+        /* Switch Pro over USB expects 0x80 0x02 / 0x80 0x04 / subcmd 0x03 0x30 on its
+         * Interrupt OUT endpoint (handled in usb_hotplug.c right after usb_fs_setup_device).
+         * Sending SET_REPORT on EP0 blocked until the controller hit its USB timeout and
+         * disconnected (errno=5 EIO) before usb_fs could even be initialized. */
+        log_line("usb_ctrl: Switch Pro skipping EP0 handshake (handled via Interrupt OUT)");
         return 0;
     }
     else if (type == CTRL_SONY_DS3) {

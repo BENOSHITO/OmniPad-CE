@@ -143,6 +143,15 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     errno = 0;
     int drv_active = ioctl(sdev->fd, USB_IFACE_DRIVER_ACTIVE, &drv_iface);
     int drv_err = (drv_active == 0) ? 0 : errno;
+    if (drv_active == 0) {
+        /* Mirror bt_adapter.c: detach an attached kernel driver on interface 0 before claiming */
+        int det_iface = 0;
+        errno = 0;
+        int det_r = ioctl(sdev->fd, USB_IFACE_DRIVER_DETACH, &det_iface);
+        int det_err = (det_r == 0) ? 0 : errno;
+        log_line("usb_hotplug: USB_IFACE_DRIVER_DETACH(0) for %s -> ret=%d errno=%d (%s) at +%ld ms",
+                 sdev->dev_path, det_r, det_err, strerror(det_err), now_ms() - base_ms);
+    }
 
     int iface = 0;
     errno = 0;
@@ -924,8 +933,9 @@ int usb_hotplug_init(void)
 void usb_hotplug_poll(long now)
 {
     if (rest_quiet()) return;   /* no new pads while the console wakes up */
-    /* Scan every 1500 ms */
-    if (now - g_usb_hotplug.last_scan_time < 1500) return;
+    /* Scan every 250 ms so controllers with short USB handshake windows (e.g. Switch Pro)
+     * are claimed well before their hardware timeout expires */
+    if (now - g_usb_hotplug.last_scan_time < 250) return;
     g_usb_hotplug.last_scan_time = now;
 
     int dead[MAX_SLOTS];
