@@ -7,6 +7,7 @@
 #include <assert.h>
 
 #include "../src/pad_types.h"
+#include "../src/version.h"
 
 /* Replicate static helpers for unit testing */
 static inline int plausible_handle(int32_t h)
@@ -237,10 +238,27 @@ static void test_gip_ack_generation(void)
     printf("OK!\n");
 }
 
+static void test_fw_bounds(void)
+{
+    printf("Testing FW 7.00 - 14.20 version bounds... ");
+    assert(ANYPAD_MIN_FW == 0x07000000U);
+    assert(ANYPAD_MAX_FW == 0x1420FFFFU);
+
+    assert(0x07000000U >= ANYPAD_MIN_FW && 0x07000000U <= ANYPAD_MAX_FW);
+    assert(0x13600000U >= ANYPAD_MIN_FW && 0x13600000U <= ANYPAD_MAX_FW);
+    assert(0x14200000U >= ANYPAD_MIN_FW && 0x14200000U <= ANYPAD_MAX_FW);
+    assert(0x1420FFFFU >= ANYPAD_MIN_FW && 0x1420FFFFU <= ANYPAD_MAX_FW);
+
+    assert(0x06500000U < ANYPAD_MIN_FW);
+    assert(0x14210000U > ANYPAD_MAX_FW);
+    assert(0x14220000U > ANYPAD_MAX_FW);
+    printf("OK!\n");
+}
+
 static void test_fw1360_handle_assignment(void)
 {
-    printf("Testing FW 13.60 device_id handle assignment... ");
-    /* Under FW 13.60, klog gives DeviceId e.g. 0x12611169 */
+    printf("Testing FW 13.60 / 14.20 device_id handle assignment... ");
+    /* Under FW 13.60+, klog gives DeviceId e.g. 0x12611169 */
     uint64_t device_id = 0x12611169ULL;
     int32_t handle = -1;
     int32_t alt_handle = -1;
@@ -251,6 +269,17 @@ static void test_fw1360_handle_assignment(void)
     }
     assert(handle == 0x12611169);
     assert(alt_handle == -1);
+
+    /* DeviceId outside signed 32-bit range must not replace the handle */
+    uint64_t large_dev_id = 0x80000001ULL;
+    int32_t kept_handle = 3;
+    int32_t kept_alt = -1;
+    if (large_dev_id > 0 && large_dev_id <= 0x7FFFFFFF) {
+        kept_alt = kept_handle;
+        kept_handle = (int32_t)large_dev_id;
+    }
+    assert(kept_handle == 3);
+    assert(kept_alt == -1);
     printf("OK!\n");
 }
 
@@ -311,6 +340,7 @@ int main(void)
     test_klog_parsing();
     test_prospero_sysctl_proc_parser();
     test_gip_ack_generation();
+    test_fw_bounds();
     test_fw1360_handle_assignment();
     test_web_api_button_codes();
 
