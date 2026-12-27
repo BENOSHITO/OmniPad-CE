@@ -39,6 +39,7 @@ typedef struct {
     pthread_t             thread;
     volatile int          stop_thread;
     volatile int          starting;     /* its reader thread is still running the handshake */
+    long                  discover_ms;  /* now_ms() when the device was discovered in probe_usb_devices */
     long                  idle_release_ms;  /* free the slot after this long without input; 0 = never */
 
 #ifdef __PROSPERO__
@@ -69,17 +70,22 @@ static uint32_t s_last_seen[6][21] = {{0}};
 
 #ifdef __PROSPERO__
 
-static void find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_addr)
+static int find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_addr, int *desc_errno_out)
 {
     *in_addr = 0;
     *out_addr = 0;
+    if (desc_errno_out) *desc_errno_out = 0;
     struct usb_gen_descriptor desc;
     uint8_t raw[512];
     memset(&desc, 0, sizeof(desc));
     memset(raw, 0, sizeof(raw));
     desc.ugd_data = raw;
     desc.ugd_maxlen = sizeof(raw);
-    if (ioctl(fd, USB_GET_FULL_DESC, &desc) != 0) return;
+    errno = 0;
+    if (ioctl(fd, USB_GET_FULL_DESC, &desc) != 0) {
+        if (desc_errno_out) *desc_errno_out = errno;
+        return -1;
+    }
     int len = desc.ugd_actlen;
     if (len <= 0 || len > (int)sizeof(raw)) len = (int)sizeof(raw);
 
@@ -126,22 +132,48 @@ static void find_usb_endpoints(int fd, int gip, uint8_t *in_addr, uint8_t *out_a
 
     if (*in_addr == 0 && in_cnt > 0) *in_addr = ins[0];
     if (*out_addr == 0 && out_cnt > 0) *out_addr = outs[0];
+    return desc.ugd_actlen;
 }
 
 static int usb_fs_setup_device(usb_slot_device_t *sdev)
 {
+    long base_ms = sdev->discover_ms ? sdev->discover_ms : now_ms();
+
+    int drv_iface = 0;
+    errno = 0;
+    int drv_active = ioctl(sdev->fd, USB_IFACE_DRIVER_ACTIVE, &drv_iface);
+    int drv_err = (drv_active == 0) ? 0 : errno;
+
     int iface = 0;
-    ioctl(sdev->fd, USB_CLAIM_INTERFACE, &iface);
+    errno = 0;
+    int claim_r = ioctl(sdev->fd, USB_CLAIM_INTERFACE, &iface);
+    int claim_err = (claim_r == 0) ? 0 : errno;
 
     int config = 0;
-    if (ioctl(sdev->fd, USB_GET_CONFIG, &config) == 0 && (config & 0xff) == 0xff) {
+    errno = 0;
+    int cfg_r = ioctl(sdev->fd, USB_GET_CONFIG, &config);
+    int cfg_err = (cfg_r == 0) ? 0 : errno;
+    if (cfg_r == 0 && (config & 0xff) == 0xff) {
         config = 0;
-        ioctl(sdev->fd, USB_SET_CONFIG, &config);
+        errno = 0;
+        int setcfg_r = ioctl(sdev->fd, USB_SET_CONFIG, &config);
+        int setcfg_err = (setcfg_r == 0) ? 0 : errno;
+        log_line("usb_hotplug: USB_SET_CONFIG(0) for %s -> ret=%d errno=%d (%s) at +%ld ms",
+                 sdev->dev_path, setcfg_r, setcfg_err, strerror(setcfg_err), now_ms() - base_ms);
     }
 
     uint8_t in_addr = 0, out_addr = 0;
     int gip = (sdev->drv->flags & PADDRV_GIP) != 0;
-    find_usb_endpoints(sdev->fd, gip, &in_addr, &out_addr);
+    int desc_err = 0;
+    int desc_r = find_usb_endpoints(sdev->fd, gip, &in_addr, &out_addr, &desc_err);
+
+    log_line("usb_hotplug: usb_fs prep %s (+%ld ms): drv_active=%d(e=%d) claim=%d(e=%d:%s) get_cfg=%d(cfg=%d,e=%d) desc=%d(e=%d) ep_in=0x%02x ep_out=0x%02x",
+             sdev->dev_path, now_ms() - base_ms,
+             drv_active, drv_err,
+             claim_r, claim_err, strerror(claim_err),
+             cfg_r, config, cfg_err,
+             desc_r, desc_err,
+             in_addr, out_addr);
 
     if (in_addr == 0) {
         in_addr = gip ? 0x82 : 0x81;
@@ -156,10 +188,11 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     init.pEndpoints = sdev->endpoints;
     init.ep_index_max = 2;
 
+    errno = 0;
     if (ioctl(sdev->fd, USB_FS_INIT, &init) != 0) {
-        if (errno != ENOTTY && errno != ENXIO && errno != EIO && errno != EBADF) {
-            log_line("usb_hotplug: USB_FS_INIT failed for %s (%s)", sdev->dev_path, strerror(errno));
-        }
+        int init_err = errno;
+        log_line("usb_hotplug: USB_FS_INIT failed for %s: errno=%d (%s) at +%ld ms",
+                 sdev->dev_path, init_err, strerror(init_err), now_ms() - base_ms);
         return 0;
     }
 
@@ -167,6 +200,8 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     struct usb_fs_open open_in;
     int in_opened = 0;
     uint8_t try_ins[] = { in_addr, 0x81, 0x82, 0x83, 0x84 };
+    char in_errs[128] = "";
+    size_t in_used = 0;
     for (size_t i = 0; i < sizeof(try_ins); i++) {
         if (try_ins[i] == 0) continue;
         memset(&open_in, 0, sizeof(open_in));
@@ -174,19 +209,31 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
         open_in.max_frames = 1;
         open_in.ep_index = sdev->in_index;
         open_in.ep_no = try_ins[i];
+        errno = 0;
         if (ioctl(sdev->fd, USB_FS_OPEN, &open_in) == 0) {
             in_addr = try_ins[i];
             in_opened = 1;
             break;
         }
+        int e = errno;
+        if (in_used < sizeof(in_errs)) {
+            in_used += (size_t)snprintf(in_errs + in_used, sizeof(in_errs) - in_used,
+                                        " 0x%02x:e=%d(%s)", try_ins[i], e, strerror(e));
+        }
     }
     if (!in_opened) {
-        log_line("usb_hotplug: USB_FS_OPEN IN failed for %s (%s)", sdev->dev_path, strerror(errno));
+        log_line("usb_hotplug: USB_FS_OPEN IN failed for %s at +%ld ms:%s",
+                 sdev->dev_path, now_ms() - base_ms, in_errs);
+        struct usb_fs_uninit uninit;
+        memset(&uninit, 0, sizeof(uninit));
+        ioctl(sdev->fd, USB_FS_UNINIT, &uninit);
         return 0;
     }
 
     sdev->has_out = 0;
     uint8_t try_outs[] = { out_addr, 0x02, 0x01, 0x03, 0x04 };
+    char out_errs[128] = "";
+    size_t out_used = 0;
     for (size_t i = 0; i < sizeof(try_outs); i++) {
         if (try_outs[i] == 0) continue;
         sdev->out_index = 1;
@@ -196,11 +243,21 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
         open_out.max_frames = 1;
         open_out.ep_index = sdev->out_index;
         open_out.ep_no = try_outs[i];
+        errno = 0;
         if (ioctl(sdev->fd, USB_FS_OPEN, &open_out) == 0) {
             out_addr = try_outs[i];
             sdev->has_out = 1;
             break;
         }
+        int e = errno;
+        if (out_used < sizeof(out_errs)) {
+            out_used += (size_t)snprintf(out_errs + out_used, sizeof(out_errs) - out_used,
+                                         " 0x%02x:e=%d(%s)", try_outs[i], e, strerror(e));
+        }
+    }
+    if (!sdev->has_out) {
+        log_line("usb_hotplug: USB_FS_OPEN OUT failed for %s at +%ld ms:%s",
+                 sdev->dev_path, now_ms() - base_ms, out_errs);
     }
 
     sdev->fs_frame[0] = sdev->rx_buf;
@@ -218,8 +275,8 @@ static int usb_fs_setup_device(usb_slot_device_t *sdev)
     sdev->endpoints[1].flags = USB_FS_FLAG_SINGLE_SHORT_OK;
 
     sdev->use_fs = 1;
-    log_line("usb_hotplug: %s claimed via USB_FS (IN=0x%02x, OUT=0x%02x)",
-             sdev->name, in_addr, out_addr);
+    log_line("usb_hotplug: %s claimed via USB_FS (IN=0x%02x, OUT=0x%02x, has_out=%d) at +%ld ms",
+             sdev->name, in_addr, out_addr, sdev->has_out, now_ms() - base_ms);
     return 1;
 }
 
@@ -376,16 +433,26 @@ static void *usb_reader_worker(void *arg)
     pad_stick_cal_t stick_cal;
     pad_stick_cal_reset(&stick_cal);
 
-    log_line("usb_hotplug: Reader thread started for slot %d (%s on %s)",
-             dev->slot, dev->name, dev->dev_path);
+    long base_ms = dev->discover_ms ? dev->discover_ms : started_at;
+    log_line("usb_hotplug: Reader thread started for slot %d (%s on %s, +%ld ms)",
+             dev->slot, dev->name, dev->dev_path, started_at - base_ms);
 
     if (dev->starting) {
         /* An 8BitDo adapter in Switch mode left each of these requests to time out: 15 s on the main
          * loop stopped every pad and read as rest mode (issue 11). Only this pad waits here. */
         usb_init_controller_handshake(dev->fd, dev->type);
+        errno = 0;
+        int acc = access(dev->dev_path, F_OK);
+        int acc_err = (acc == 0) ? 0 : errno;
+        log_line("usb_hotplug: slot %d after handshake (+%ld ms, access(%s)=%d errno=%d %s)",
+                 dev->slot, now_ms() - base_ms, dev->dev_path, acc, acc_err, strerror(acc_err));
 #ifdef __PROSPERO__
-        if (!usb_fs_setup_device(dev)) {
-            log_line("usb_hotplug: Failed to setup usb_fs for %s, closing", dev->dev_path);
+        int fs_ok = usb_fs_setup_device(dev);
+        log_line("usb_hotplug: slot %d after usb_fs_setup (+%ld ms, ok=%d)",
+                 dev->slot, now_ms() - base_ms, fs_ok);
+        if (!fs_ok) {
+            log_line("usb_hotplug: Failed to setup usb_fs for %s, closing (+%ld ms)",
+                     dev->dev_path, now_ms() - base_ms);
             dev->stop_thread = 1;
             dev->starting = 0;
             return NULL;
@@ -420,12 +487,28 @@ static void *usb_reader_worker(void *arg)
         static const uint8_t handshake[] = {0x80, 0x02};
         static const uint8_t no_timeout[] = {0x80, 0x04};
         static const uint8_t full_reports[] = {0x01, 0x00, 0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40, 0x03, 0x30};
+        struct usb_fs_endpoint *out_ep = &dev->endpoints[dev->out_index];
+        errno = 0;
         int r1 = usb_fs_send_packet(dev, handshake, sizeof(handshake), 80);
+        int e1 = (r1 >= 0) ? 0 : errno;
+        int st1 = out_ep->status;
         usleep(20000);
+        errno = 0;
         int r2 = usb_fs_send_packet(dev, no_timeout, sizeof(no_timeout), 80);
+        int e2 = (r2 >= 0) ? 0 : errno;
+        int st2 = out_ep->status;
         usleep(20000);
+        errno = 0;
         int r3 = usb_fs_send_packet(dev, full_reports, sizeof(full_reports), 80);
-        log_line("usb_hotplug: Switch handshake sent on OUT for slot %d -> %d %d %d", dev->slot, r1, r2, r3);
+        int e3 = (r3 >= 0) ? 0 : errno;
+        int st3 = out_ep->status;
+        if (r1 < 0 || r2 < 0 || r3 < 0) {
+            log_line("usb_hotplug: Switch handshake sent on OUT for slot %d (+%ld ms) -> %d(e=%d,st=%d) %d(e=%d,st=%d) %d(e=%d,st=%d)",
+                     dev->slot, now_ms() - base_ms, r1, e1, st1, r2, e2, st2, r3, e3, st3);
+        } else {
+            log_line("usb_hotplug: Switch handshake sent on OUT for slot %d (+%ld ms) -> %d %d %d",
+                     dev->slot, now_ms() - base_ms, r1, r2, r3);
+        }
     }
     if (dev->use_fs && dev->has_out && (dev->drv->flags & PADDRV_XINPUT_LED_OUT)) {
         /* XInput hosts set the player LED on the interrupt OUT endpoint right after
@@ -701,6 +784,7 @@ static void probe_usb_devices(void)
 
             int fd = open(path, O_RDWR | O_NONBLOCK);
             if (fd < 0) continue;
+            long discover_ms = now_ms();
 
             uint16_t vid = 0, pid = 0;
 #ifdef __PROSPERO__
@@ -780,6 +864,7 @@ static void probe_usb_devices(void)
             sdev->name = ctrl_name;
             sdev->stop_thread = 0;
             sdev->starting = slow_start;
+            sdev->discover_ms = discover_ms;
 
 #ifdef __PROSPERO__
             if (!slow_start && !usb_fs_setup_device(sdev)) {

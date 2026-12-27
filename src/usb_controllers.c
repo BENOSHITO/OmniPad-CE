@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <errno.h>
 #include <sys/ioctl.h>
 
 #ifdef __PROSPERO__
@@ -32,7 +33,9 @@ int usb_init_controller_handshake(int fd, usb_controller_type_t type)
     struct usb_ctl_request req;
 
     if (type == CTRL_NINTENDO_SWITCH_PRO) {
-        /* Switch Pro handshake 1: 0x80 0x02 0x01 */
+        long t0 = now_ms();
+
+        /* Switch Pro handshake 1: 0x80 0x02 */
         uint8_t hs1[] = { 0x80, 0x02 };
         memset(&req, 0, sizeof(req));
         req.ucr_request.bmRequestType = 0x21; /* Class, Interface */
@@ -40,22 +43,43 @@ int usb_init_controller_handshake(int fd, usb_controller_type_t type)
         USETW(req.ucr_request.wValue, 0x0101);
         USETW(req.ucr_request.wLength, sizeof(hs1));
         req.ucr_data = hs1;
-        ioctl(fd, USB_DO_REQUEST, &req);
+        long s1 = now_ms();
+        errno = 0;
+        int r1 = ioctl(fd, USB_DO_REQUEST, &req);
+        int e1 = (r1 == 0) ? 0 : errno;
+        long e1_ms = now_ms();
+        log_line("usb_ctrl: Switch Pro hs1 (80 02) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
+                 r1, e1, strerror(e1), req.ucr_actlen, e1_ms - s1, e1_ms - t0);
         usleep(20000);
 
         /* Handshake 2: 0x80 0x04 */
         uint8_t hs2[] = { 0x80, 0x04 };
+        req.ucr_actlen = 0;
         USETW(req.ucr_request.wLength, sizeof(hs2));
         req.ucr_data = hs2;
-        ioctl(fd, USB_DO_REQUEST, &req);
+        long s2 = now_ms();
+        errno = 0;
+        int r2 = ioctl(fd, USB_DO_REQUEST, &req);
+        int e2 = (r2 == 0) ? 0 : errno;
+        long e2_ms = now_ms();
+        log_line("usb_ctrl: Switch Pro hs2 (80 04) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
+                 r2, e2, strerror(e2), req.ucr_actlen, e2_ms - s2, e2_ms - t0);
         usleep(20000);
 
         /* Handshake 3: Enable standard 60Hz full reporting (subcommand 0x03 0x30) */
         uint8_t hs3[] = { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x30 };
+        req.ucr_actlen = 0;
         USETW(req.ucr_request.wLength, sizeof(hs3));
         req.ucr_data = hs3;
-        ioctl(fd, USB_DO_REQUEST, &req);
-        log_line("usb_ctrl: Switch Pro handshake completed");
+        long s3 = now_ms();
+        errno = 0;
+        int r3 = ioctl(fd, USB_DO_REQUEST, &req);
+        int e3 = (r3 == 0) ? 0 : errno;
+        long e3_ms = now_ms();
+        log_line("usb_ctrl: Switch Pro hs3 (01..03 30) ret=%d errno=%d (%s) actlen=%d step=%ld ms (+%ld ms)",
+                 r3, e3, strerror(e3), req.ucr_actlen, e3_ms - s3, e3_ms - t0);
+        log_line("usb_ctrl: Switch Pro handshake completed (r=%d/%d/%d, total=%ld ms)",
+                 r1, r2, r3, e3_ms - t0);
         return 0;
     }
     else if (type == CTRL_SONY_DS3) {
