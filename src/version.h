@@ -10,9 +10,9 @@
 #define ANYPAD_BUILD            121
 #endif
 #define ANYPAD_AUTHOR           "Diego Lima & PS5 Scene Community"
-#define ANYPAD_DESCRIPTION      "USB, 2.4G dongle and Bluetooth (own USB adapter) gamepads for PS5 (FW 7.00 - 13.60, 14.20 experimental)"
+#define ANYPAD_DESCRIPTION      "USB, 2.4G dongle and Bluetooth (own USB adapter) gamepads for PS5 (FW 7.00 - 14.20)"
 
-/* Supported firmware bounds: 7.00 through 13.60 (Relapse) + 14.20 (experimental) */
+/* Supported firmware bounds: 7.00 through 14.20 */
 #define ANYPAD_MIN_FW           0x07000000  /* 7.00 */
 #define ANYPAD_MAX_FW           0x1420FFFF  /* 14.20.xx */
 
